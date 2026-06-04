@@ -57,14 +57,23 @@ class DNSTunnelPredictor:
 
     def __init__(self, model_dir: Optional[str] = None):
         base = pathlib.Path(model_dir) if model_dir else _MODEL_DIR
+        required = ["content_xgb.pkl", "content_rf.pkl", "ngram_model.pkl"]
+        missing = [name for name in required if not (base / name).exists()]
+        if missing:
+            missing_list = ", ".join(missing)
+            raise FileNotFoundError(
+                f"Missing model artifact(s) in {base}: {missing_list}. "
+                "Train the model first with: python model/train.py --out model/saved_model"
+            )
 
         self.content_xgb  = joblib.load(base / "content_xgb.pkl")
         self.content_rf   = joblib.load(base / "content_rf.pkl")
         self.ngram_model  = joblib.load(base / "ngram_model.pkl")
 
-        # Inject runtime lookup state into extractor so derived features work.
+        # Inject runtime lookup state into entropy module so derived features work.
+        import features.entropy as _ent
         import features.extractor as _ext
-        _ext._BIGRAM_MODEL = self.ngram_model
+        _ent._BIGRAM_MODEL = self.ngram_model
         project_root = pathlib.Path(__file__).resolve().parent.parent
         self.alexa_set = _ext.load_alexa_set([
             project_root / "data" / "raw" / "top-1m_transco.csv",
@@ -129,7 +138,7 @@ class DNSTunnelPredictor:
             ttl                    = ttl,
             query_rate             = query_rate,
             burst_score            = burst_score,
-            alexa_match            = alexa_match,
+            alexa_match_val        = alexa_match,
             queries_per_30s        = queries_per_30s,
             unique_domains_per_30s = unique_domains_per_30s,
             mean_entropy_per_30s   = mean_entropy_per_30s,

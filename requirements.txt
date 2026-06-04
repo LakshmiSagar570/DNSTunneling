@@ -1,3 +1,4 @@
+# Core ML
 scapy
 pyshark
 pandas
@@ -5,9 +6,26 @@ numpy
 scikit-learn==1.6.1
 xgboost
 shap
-fastapi
-uvicorn
-sqlalchemy
-requests
-tqdm
 joblib
+tqdm
+imbalanced-learn
+# API
+fastapi
+uvicorn[standard]
+python-multipart
+# Auth & Security
+passlib[bcrypt]
+python-jose[cryptography]
+itsdangerous
+slowapi                  # rate limiting
+# Database
+sqlalchemy[asyncio]
+asyncpg                  # async postgres driver
+alembic                  # migrations
+# Agent
+requests
+python-dotenv
+# Dev / Test
+pytest
+pytest-asyncio
+httpx                    # async test client for FastAPI

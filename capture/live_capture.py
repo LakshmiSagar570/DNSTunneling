@@ -14,74 +14,12 @@ Usage
 import argparse
 import json
 import time
-from collections import defaultdict, deque
 from datetime import datetime
 
 import requests
 from scapy.all import DNS, DNSQR, IP, IPv6, UDP, sniff
 
-# ── Per-IP sliding window state ───────────────────────────────────────────────
-_WINDOW_SECS  = 30
-_ip_windows: dict[str, deque] = defaultdict(lambda: deque())   # ip → deque of (ts, entropy, domain)
-_ip_burst:   dict[str, list]  = defaultdict(list)              # ip → list of timestamps (last 5s)
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def _shannon_entropy(s: str) -> float:
-    from collections import Counter
-    import math
-    if not s:
-        return 0.0
-    counts = Counter(s)
-    n = len(s)
-    return -sum((c / n) * math.log2(c / n) for c in counts.values())
-
-
-def _apex(domain: str) -> str:
-    parts = domain.strip(".").split(".")
-    return ".".join(parts[-2:]) if len(parts) >= 2 else domain
-
-
-def _window_features(src_ip: str, domain: str, entropy: float) -> dict:
-    now = time.time()
-    win = _ip_windows[src_ip]
-
-    # Add current event
-    win.append((now, entropy, _apex(domain)))
-
-    # Evict entries older than 30s
-    while win and now - win[0][0] > _WINDOW_SECS:
-        win.popleft()
-
-    # Burst: events in last 5s
-    burst_win = _ip_burst[src_ip]
-    burst_win.append(now)
-    while burst_win and now - burst_win[0] > 5:
-        burst_win.pop(0)
-
-    timestamps = [e[0] for e in win]
-    entropies  = [e[1] for e in win]
-    apexes     = [e[2] for e in win]
-
-    queries_per_30s        = len(win)
-    unique_domains_per_30s = len(set(apexes))
-    mean_entropy_per_30s   = round(sum(entropies) / max(len(entropies), 1), 4)
-    query_rate_per_ip      = round(len(timestamps) / _WINDOW_SECS, 4)
-    burst_score            = len(burst_win)
-
-    apex_counts = defaultdict(int)
-    for a in apexes:
-        apex_counts[a] += 1
-    apex_concentration = round(max(apex_counts.values()) / max(len(apexes), 1), 4)
-
-    return {
-        "queries_per_30s":        queries_per_30s,
-        "unique_domains_per_30s": unique_domains_per_30s,
-        "mean_entropy_per_30s":   mean_entropy_per_30s,
-        "query_rate_per_ip":      query_rate_per_ip,
-        "burst_score":            burst_score,
-        "apex_concentration":     apex_concentration,
-    }
 
 
 # ── Packet handler ────────────────────────────────────────────────────────────
@@ -109,8 +47,7 @@ def _make_handler(api_url: str, dry_run: bool, verbose: bool):
         qtype_map = {1:"A", 28:"AAAA", 5:"CNAME", 15:"MX", 16:"TXT", 10:"NULL"}
         qtype_str = qtype_map.get(qtype_int, "OTHER")
 
-        entropy = round(_shannon_entropy(domain), 4)
-        win     = _window_features(src_ip, domain, entropy)
+
 
         payload = {
             "domain": domain,

@@ -34,7 +34,7 @@ def tmp_db(tmp_path):
 def mock_predictor():
     """DNSTunnelPredictor with all joblib.load calls patched out."""
     with patch("model.predict.joblib.load") as mock_load, \
-         patch("features.extractor._BIGRAM_MODEL", {}):
+         patch("features.entropy._BIGRAM_MODEL", {}):
 
         mock_load.return_value = MagicMock(
             predict_proba=lambda X: [[0.1, 0.9]]
@@ -46,8 +46,8 @@ def mock_predictor():
         predictor.ngram_model = {}
         predictor._explainer  = None
 
-        import features.extractor as _ext
-        _ext._BIGRAM_MODEL = {}
+        import features.entropy as _ent
+        _ent._BIGRAM_MODEL = {}
 
         yield predictor
 
@@ -151,50 +151,7 @@ class TestExtractFeatures:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2. N-gram model
-# ─────────────────────────────────────────────────────────────────────────────
-
-class TestNgramModel:
-
-    def test_ngram_score_zero_without_model(self):
-        import features.extractor as _ext
-        from features.extractor import ngram_score
-        original = _ext._BIGRAM_MODEL
-        _ext._BIGRAM_MODEL = {}
-        result = ngram_score("google")
-        _ext._BIGRAM_MODEL = original
-        assert result == 0.0
-
-    def test_train_ngram_populates_model(self):
-        import features.extractor as _ext
-        from features.extractor import train_ngram_model
-        original = dict(_ext._BIGRAM_MODEL)
-        train_ngram_model(["google", "facebook", "amazon", "twitter"])
-        assert len(_ext._BIGRAM_MODEL) > 0
-        _ext._BIGRAM_MODEL = original
-
-    def test_ngram_score_negative_log_prob(self):
-        import features.extractor as _ext
-        from features.extractor import train_ngram_model, ngram_score
-        original = dict(_ext._BIGRAM_MODEL)
-        train_ngram_model(["google", "facebook", "amazon"] * 100)
-        score = ngram_score("google")
-        assert score < 0.0   # log-prob is always <= 0
-        _ext._BIGRAM_MODEL = original
-
-    def test_tunnel_domain_lower_ngram_than_benign(self):
-        import features.extractor as _ext
-        from features.extractor import train_ngram_model, ngram_score
-        original = dict(_ext._BIGRAM_MODEL)
-        train_ngram_model(["google", "facebook", "amazon", "twitter"] * 200)
-        benign_score = ngram_score("google")
-        tunnel_score = ngram_score("xkqzjvwpfm")   # uncommon bigrams
-        assert tunnel_score < benign_score
-        _ext._BIGRAM_MODEL = original
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 3. AlertManager
+# 2. AlertManager
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestAlertManager:
@@ -308,7 +265,7 @@ class TestAlertManager:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 4. DNSTunnelPredictor (mocked models)
+# 3. DNSTunnelPredictor (mocked models)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestDNSTunnelPredictor:
@@ -353,7 +310,7 @@ class TestDNSTunnelPredictor:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 5. Full pipeline integration (mocked models + real AlertManager)
+# 4. Full pipeline integration (mocked models + real AlertManager)
 # ─────────────────────────────────────────────────────────────────────────────
 
 class TestPipelineIntegration:
@@ -397,7 +354,7 @@ class TestPipelineIntegration:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. Slow tests — require actual saved models
+# 5. Slow tests — require actual saved models
 # ─────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.slow

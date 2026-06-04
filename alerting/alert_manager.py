@@ -220,15 +220,16 @@ class AlertManager:
         """Return bucketed event counts for the sparkline chart."""
         with self._conn() as conn:
             rows = conn.execute(
-                f"""
+                """
                 SELECT
                     strftime('%Y-%m-%dT%H:%M', ts) AS bucket,
                     SUM(CASE WHEN label=1 THEN 1 ELSE 0 END) AS tunnels,
                     SUM(CASE WHEN label=0 THEN 1 ELSE 0 END) AS benign
                 FROM events
-                WHERE ts >= datetime('now', '-{hours} hours')
+                WHERE ts >= datetime('now', ?)
                 GROUP BY bucket
                 ORDER BY bucket
-                """
+                """,
+                (f"-{hours} hours",)
             ).fetchall()
         return [dict(r) for r in rows]

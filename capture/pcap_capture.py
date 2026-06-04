@@ -1,72 +1,4 @@
 
-import pyshark
-import pandas as pd
-from features.extractor import extract_features
-
-
-def read_pcap(filepath: str, label: int = -1) -> pd.DataFrame:
-    """
-    Parse a PCAP file, extract features from every DNS query.
-    label: 0 = benign, 1 = tunnel, 2 = exfiltration, -1 = unknown
-    """
-    cap = pyshark.FileCapture(
-        filepath,
-        display_filter="dns",
-        keep_packets=False
-    )
-
-    records = []
-
-    for pkt in cap:
-        try:
-            dns = pkt.dns
-
-            # Only process query packets (not responses)
-            if dns.flags_response == "0":
-                continue
-
-            domain      = str(dns.qry_name)
-            query_type  = str(dns.qry_type)
-            resp_size   = int(pkt.length)
-            ttl         = int(dns.resp_ttl) if hasattr(dns, "resp_ttl") else 300
-
-            features = extract_features(
-                domain=domain,
-                query_type=query_type,
-                response_size=resp_size,
-                ttl=ttl,
-            )
-
-            features["domain"] = domain
-            features["label"]  = label
-            records.append(features)
-
-        except AttributeError:
-            continue  # Packet missing expected DNS fields, skip
-
-    cap.close()
-
-    return pd.DataFrame(records)
-
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 2:
-        print("Usage: python capture/pcap_reader.py <file.pcap> [label]")
-        sys.exit(1)
-
-    pcap_path = sys.argv[1]
-    label     = int(sys.argv[2]) if len(sys.argv) > 2 else -1
-
-    df = read_pcap(pcap_path, label=label)
-    print(f"Parsed {len(df)} DNS records")
-    print(df[["domain", "entropy", "query_length", "label"]].head(20))
-
-    out = pcap_path.replace(".pcap", "_features.csv")
-    df.to_csv(out, index=False)
-    print(f"Saved to {out}")
-=======
 # capture/pcap_capture.py
 """
 Offline PCAP analysis using Scapy.
@@ -84,64 +16,13 @@ Usage
 import argparse
 import json
 import time
-from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 
 import requests
 from scapy.all import DNS, DNSQR, IP, IPv6, PcapReader
 
-# ── Per-IP sliding window (same logic as live_capture) ───────────────────────
-_WINDOW_SECS = 30
 
-def _shannon_entropy(s: str) -> float:
-    from collections import Counter
-    import math
-    if not s:
-        return 0.0
-    counts = Counter(s)
-    n = len(s)
-    return -sum((c / n) * math.log2(c / n) for c in counts.values())
-
-
-def _apex(domain: str) -> str:
-    parts = domain.strip(".").split(".")
-    return ".".join(parts[-2:]) if len(parts) >= 2 else domain
-
-
-class _IPState:
-    """Per-IP sliding window state, keyed to PCAP packet timestamps."""
-
-    def __init__(self):
-        self.window: deque = deque()   # (ts, entropy, apex)
-        self.burst:  list  = []        # timestamps in last 5s
-
-    def update(self, ts: float, domain: str, entropy: float) -> dict:
-        apex = _apex(domain)
-        self.window.append((ts, entropy, apex))
-
-        while self.window and ts - self.window[0][0] > _WINDOW_SECS:
-            self.window.popleft()
-
-        self.burst.append(ts)
-        while self.burst and ts - self.burst[0] > 5:
-            self.burst.pop(0)
-
-        entropies  = [e[1] for e in self.window]
-        apexes     = [e[2] for e in self.window]
-
-        apex_counts = defaultdict(int)
-        for a in apexes:
-            apex_counts[a] += 1
-
-        return {
-            "queries_per_30s":        len(self.window),
-            "unique_domains_per_30s": len(set(apexes)),
-            "mean_entropy_per_30s":   round(sum(entropies) / max(len(entropies), 1), 4),
-            "query_rate_per_ip":      round(len(self.window) / _WINDOW_SECS, 4),
-            "burst_score":            len(self.burst),
-            "apex_concentration":     round(max(apex_counts.values()) / max(len(apexes), 1), 4),
-        }
 
 
 # ── PCAP reader ───────────────────────────────────────────────────────────────
@@ -192,7 +73,6 @@ def analyse(
     if not path.exists():
         raise FileNotFoundError(f"PCAP not found: {pcap_path}")
 
-    ip_states: dict[str, _IPState] = defaultdict(_IPState)
     results   = []
     total     = 0
     tunnels   = 0
@@ -202,8 +82,6 @@ def analyse(
 
     for ts, src_ip, domain, qtype_str in read_pcap(pcap_path):
         total += 1
-        entropy = round(_shannon_entropy(domain), 4)
-        ip_states[src_ip].update(ts, domain, entropy)
 
         ts_str = datetime.utcfromtimestamp(ts).strftime("%H:%M:%S")
 

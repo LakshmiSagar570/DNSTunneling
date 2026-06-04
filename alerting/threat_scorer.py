@@ -78,15 +78,20 @@ class ThreatScorer:
     Thread-safe: each update acquires a per-IP lock (striped locking).
     """
 
-    def __init__(self, alert_manager: Optional[AlertManager] = None):
+    def __init__(self, alert_manager: Optional[AlertManager] = None, num_locks: int = 16):
         self._records: Dict[str, IPRecord] = {}
         self._am = alert_manager or AlertManager()
-        self._lock = threading.Lock()
+        self._num_locks = num_locks
+        self._locks = [threading.Lock() for _ in range(num_locks)]
+
+    def _get_lock(self, ip: str) -> threading.Lock:
+        lock_idx = hash(ip) % self._num_locks
+        return self._locks[lock_idx]
 
     # ── Internal ───────────────────────────────────────────────────────────────
 
     def _get_or_create(self, ip: str) -> IPRecord:
-        """Caller must hold self._lock."""
+        """Caller must hold the per-IP lock."""
         if ip not in self._records:
             self._records[ip] = IPRecord(ip=ip)
         return self._records[ip]
@@ -148,7 +153,7 @@ class ThreatScorer:
         self._am.log_event(ip=ip, domain=domain, score=score, label=label,
                            shap_top3=shap_top3, model_used=model_used)
 
-        with self._lock:
+        with self._get_lock(ip):
             rec = self._get_or_create(ip)
             transition_msg = self._advance(rec, score, label)
             result = rec.to_dict()
@@ -159,7 +164,7 @@ class ThreatScorer:
         return result
 
     def get_state(self, ip: str) -> dict:
-        with self._lock:
+        with self._get_lock(ip):
             rec = self._records.get(ip)
         return rec.to_dict() if rec else {"ip": ip, "state": State.CLEAN.value,
                                           "mean_score": 0, "window_size": 0,
@@ -168,20 +173,31 @@ class ThreatScorer:
                                           "confirmed_at": None, "blocked_at": None}
 
     def get_all_states(self) -> list:
-        with self._lock:
+        # To get all states safely, we must acquire all locks in order
+        for lock in self._locks:
+            lock.acquire()
+        try:
             return [r.to_dict() for r in self._records.values()]
+        finally:
+            for lock in reversed(self._locks):
+                lock.release()
 
     def get_active_threats(self) -> list:
         """Return only SUSPICIOUS / CONFIRMED / BLOCKED IPs."""
-        with self._lock:
+        for lock in self._locks:
+            lock.acquire()
+        try:
             return [
                 r.to_dict() for r in self._records.values()
                 if r.state != State.CLEAN
             ]
+        finally:
+            for lock in reversed(self._locks):
+                lock.release()
 
     def block_ip(self, ip: str) -> dict:
         """Manually escalate an IP to BLOCKED."""
-        with self._lock:
+        with self._get_lock(ip):
             rec = self._get_or_create(ip)
             rec.state      = State.BLOCKED
             rec.blocked_at = datetime.now(timezone.utc)
@@ -191,7 +207,7 @@ class ThreatScorer:
 
     def reset_ip(self, ip: str) -> dict:
         """Reset an IP to CLEAN (false-positive / operator whitelist)."""
-        with self._lock:
+        with self._get_lock(ip):
             rec = self._get_or_create(ip)
             rec.state         = State.CLEAN
             rec.window.clear()
@@ -203,15 +219,20 @@ class ThreatScorer:
         return result
 
     def is_blocked(self, ip: str) -> bool:
-        with self._lock:
+        with self._get_lock(ip):
             rec = self._records.get(ip)
         return rec is not None and rec.state == State.BLOCKED
 
     def summary(self) -> dict:
-        with self._lock:
+        for lock in self._locks:
+            lock.acquire()
+        try:
             counts = {s: 0 for s in State}
             for rec in self._records.values():
                 counts[rec.state] += 1
+        finally:
+            for lock in reversed(self._locks):
+                lock.release()
         return {
             "total_ips":  len(self._records),
             "clean":      counts[State.CLEAN],

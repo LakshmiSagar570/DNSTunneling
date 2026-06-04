@@ -25,9 +25,14 @@ from typing import List
 import urllib.request
 import urllib.error
 import json
+import os
+from dotenv import load_dotenv
+
+load_dotenv("agent/.env")
+API_KEY = os.environ.get("SENTINEL_API_KEY", "")
 
 # ── Config ────────────────────────────────────────────────────────────────────
-API_URL      = "http://127.0.0.1:8000/predict"
+API_URL      = "http://127.0.0.1:8000/api/ingest"
 BENIGN_RATIO = 0.35   # fraction of requests that are benign
 
 # Realistic benign domains (CDN / telemetry / update endpoints)
@@ -94,7 +99,7 @@ def make_benign_domain() -> str:
 def _post(url: str, payload: dict) -> dict:
     data = json.dumps(payload).encode()
     req  = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        url, data=data, headers={"Content-Type": "application/json", "X-API-Key": API_KEY}, method="POST"
     )
     with urllib.request.urlopen(req, timeout=5) as resp:
         return json.loads(resp.read())
@@ -102,13 +107,23 @@ def _post(url: str, payload: dict) -> dict:
 
 def send_prediction(ip: str, domain: str, quiet: bool = False) -> None:
     try:
-        result = _post(API_URL, {"src_ip": ip, "domain": domain})
+        import hashlib, hmac as _hmac
+        org_id = os.environ.get("SENTINEL_ORG_ID", "")
+        payload = {
+            "queries": [{"domain": domain, "src_ip": ip, "query_type": "TXT"}],
+            "agent_version": "sim-1.0",
+        }
+        body_bytes = json.dumps(payload, separators=(",", ":")).encode()
+        signature  = _hmac.new(org_id.encode(), body_bytes, hashlib.sha256).hexdigest()
+        payload["hmac_signature"] = signature
+        result = _post(API_URL, payload)
         if not quiet:
-            verdict = result.get("verdict", "?")
-            score   = result.get("score", 0)
-            state   = result.get("ip_state", {}).get("state", "?")
-            marker  = "🔴" if verdict == "TUNNEL" else "🟢"
-            print(f"{marker} [{ip}] {domain[:55]:<55}  score={score:.3f}  ip_state={state}")
+            results = result.get("results", [{}])
+            if results:
+                verdict = results[0].get("verdict", "?")
+                score   = results[0].get("score", 0)
+                marker  = "🔴" if verdict == "TUNNEL" else "🟢"
+                print(f"{marker} [{ip}] {domain[:55]:<55}  score={score:.3f}")
     except urllib.error.URLError as exc:
         print(f"⚠ API unreachable ({exc}). Is the server running?")
     except Exception as exc:
@@ -210,7 +225,7 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = argparse.parse_args() if False else _parse_args()
-    API_URL = args.api.rstrip("/") + "/predict"
+    API_URL = args.api.rstrip("/")
 
     attacker_ips = [f"10.0.{random.randint(0,255)}.{random.randint(1,254)}"
                     for _ in range(args.ips)]

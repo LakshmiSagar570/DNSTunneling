@@ -1,28 +1,58 @@
-# Python
+# ── Python ────────────────────────────────────────
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Virtual environments
-.env
-.venv/
-venv/
-ENV/
-env/
-.Python
-
-# Distribution / packaging
-build/
-dist/
+*.pyo
 *.egg-info/
+dist/
+build/
 *.egg
 
-# Editors and IDEs
+# ── Virtual environment ──────────────────────────
+venv/
+.venv/
+env/
+
+# ── Environment / Secrets (CRITICAL) ─────────────
+.env
+
+# ── Saved ML models (large binaries) ─────────────
+model/saved_model/*.pkl
+model/saved_model/*.joblib
+
+# ── SQLite database (runtime-generated) ───────────
+data/alerts.db
+data/alerts.db-wal
+data/alerts.db-shm
+
+# ── Large datasets ───────────────────────────────
+test_data_combined_labeled.csv
+data/raw/*.csv
+
+# ── IDE / Editor ─────────────────────────────────
 .vscode/
 .idea/
-*.sublime-project
-*.sublime-workspace
+*.swp
+*.swo
+*~
 
-# OS files
+# ── OS files ─────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# ── PCAP files (large, test/simulation output) ───
+*.pcap
+*.pcapng
+
+# ── Node.js (dashboard) ──────────────────────────
+node_modules/
+package-lock.json
+
+# ── Windows ADS metadata ─────────────────────────
+*:Zone.Identifier
+
+# ── Backup files ─────────────────────────────────
+*.bak
+
+# ── Misc ─────────────────────────────────────────
+*.log
+.pytest_cache/

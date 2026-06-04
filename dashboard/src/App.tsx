@@ -16,13 +16,14 @@ import {
 } from "recharts";
 import * as THREE from "three";
 
-const API_BASE = "http://localhost:5173/api";
+const API_BASE = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 const POLL_MS = 3000;
 
 const api = axios.create({
   baseURL: API_BASE,
   timeout: 5000,
   headers: { "Content-Type": "application/json" },
+  withCredentials: true,   // sends httpOnly JWT cookie on every request
 });
 
 type HealthResponse = {
@@ -49,18 +50,6 @@ type StatsResponse = {
   active_threats?: IpState[];
 };
 
-type PredictResponse = {
-  domain: string;
-  src_ip: string;
-  label: number;
-  score: number;
-  verdict: "BENIGN" | "TUNNEL" | string;
-  model_used: string;
-  shap_top3: ShapPair[];
-  ip_state?: IpState;
-  latency_ms?: number;
-};
-
 type TimelinePoint = {
   bucket?: string;
   tunnels?: number;
@@ -70,10 +59,12 @@ type TimelinePoint = {
 type EventRow = {
   id?: number;
   ts?: string;
+  received_at?: string;   // ← add this
   src_ip?: string;
   domain?: string;
   score?: number;
   label?: number;
+  verdict?: string;       // ← add this
   model_used?: string;
   shap_feat1?: string;
   shap_val1?: number;
@@ -429,20 +420,16 @@ export default function App() {
   const [events, setEvents] = useState<EventRow[]>([]);
   const [alerts, setAlerts] = useState<AlertRow[]>([]);
   const [ips, setIps] = useState<IpState[]>([]);
-  const [domain, setDomain] = useState("google.com");
-  const [srcIp, setSrcIp] = useState("10.0.0.1");
-  const [prediction, setPrediction] = useState<PredictResponse | null>(null);
-  const [predicting, setPredicting] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string>("--:--:--");
 
   const fetchAll = useCallback(async () => {
     const [healthData, statsData, timelineData, eventsData, alertsData, ipsData] = await Promise.all([
       getJson<HealthResponse>("/health"),
-      getJson<StatsResponse>("/stats"),
-      getJson<TimelinePoint[]>("/timeline?hours=24&bucket_minutes=5"),
-      getJson<EventRow[]>("/events?limit=80"),
-      getJson<AlertRow[]>("/alerts?limit=80"),
-      getJson<unknown>("/ips"),
+      getJson<StatsResponse>("/api/stats"),
+      getJson<TimelinePoint[]>("/api/timeline?hours=24&bucket_minutes=5"),
+      getJson<EventRow[]>("/api/events?limit=80"),
+      getJson<AlertRow[]>("/api/alerts?limit=80"),
+      getJson<unknown>("/api/ips"),
     ]);
 
     if (healthData) setHealth(healthData);
@@ -463,33 +450,20 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [fetchAll]);
 
-  const handlePredict = async () => {
-    const cleanDomain = domain.trim();
-    const cleanIp = srcIp.trim();
-    if (!cleanDomain || !cleanIp || predicting) return;
-
-    setPredicting(true);
-    const result = await postJson<PredictResponse>("/predict", {
-      domain: cleanDomain,
-      src_ip: cleanIp,
-    });
-    if (result) setPrediction(result);
-    setPredicting(false);
-    await fetchAll();
-  };
+  
 
   const handleAck = async (id: number) => {
-    await postJson(`/alerts/${id}/ack`, {});
+    await postJson(`/api/alerts/${id}/ack`, {});
     await fetchAll();
   };
 
   const handleBlock = async (ip: string) => {
-    await postJson(`/ip/${encodeURIComponent(ip)}/block`, {});
+    await postJson(`/api/ip/${encodeURIComponent(ip)}/block`, {});
     await fetchAll();
   };
 
   const handleReset = async (ip: string) => {
-    await postJson(`/ip/${encodeURIComponent(ip)}/reset`, {});
+    await postJson(`api/ip/${encodeURIComponent(ip)}/reset`, {});
     await fetchAll();
   };
 
@@ -507,9 +481,8 @@ export default function App() {
   const latestTunnelEvent = useMemo(() => events.find((event) => event.label === 1) ?? null, [events]);
 
   const shapRows = useMemo<ShapPair[]>(() => {
-    if (prediction?.label === 1 && prediction.shap_top3?.length) return prediction.shap_top3;
-    return eventShap(latestTunnelEvent);
-  }, [latestTunnelEvent, prediction]);
+  return eventShap(latestTunnelEvent);
+}, [latestTunnelEvent]);
 
   const shapChartData = useMemo(
     () => shapRows.map(([feature, value]) => ({ feature, value: Math.abs(value), signed: value })),
@@ -1356,6 +1329,12 @@ export default function App() {
               <span>poll {POLL_MS / 1000}s</span>
               <span>api {API_BASE}</span>
               <span>updated {lastUpdated}</span>
+              <a
+                href="/auth/keys"
+                style={{ color: 'var(--cyan)', fontFamily: 'var(--font-data)', fontSize: 12, textDecoration: 'none' }}
+              >
+                api keys
+              </a>
             </div>
 
             <div className="health-pill">
@@ -1365,6 +1344,13 @@ export default function App() {
               />
               {online ? "online" : "offline"}
             </div>
+            <button
+                className="ghost-button"
+                style={{ fontSize: 12, padding: '6px 12px', minHeight: 36 }}
+                onClick={async () => {
+                await api.post('/auth/logout')
+                window.location.href = '/login'
+                }}> sign out </button>
           </div>
         </header>
 
@@ -1399,67 +1385,115 @@ export default function App() {
             </div>
 
             <aside className="panel predictor-panel">
-              <div>
-                <div className="panel-kicker">live prediction</div>
-                <div className="risk-dial">
-                  <div className="dial-core">
-                    <strong>{prediction ? formatPct(prediction.score) : formatPct(riskScore)}</strong>
-                    <span>{prediction ? prediction.verdict : "system risk"}</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="predict-form">
-                <input
-                  className="field"
-                  value={domain}
-                  onChange={(event) => setDomain(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void handlePredict();
-                  }}
-                  placeholder="domain"
-                />
-                <input
-                  className="field"
-                  value={srcIp}
-                  onChange={(event) => setSrcIp(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void handlePredict();
-                  }}
-                  placeholder="source IP"
-                />
-                <button className="primary-button" disabled={predicting} onClick={() => void handlePredict()}>
-                  {predicting ? "scanning" : "analyze"}
-                </button>
-              </div>
-
-              {prediction && (
-                <div className="prediction-strip">
-                  <div>
-                    <div className="verdict-score" style={{ color: prediction.label === 1 ? "var(--red)" : "var(--green)" }}>
-                      {formatScore(prediction.score)}
-                    </div>
-                    <div className="panel-kicker">malicious probability</div>
-                  </div>
-                  <div>
-                    <div className="verdict-meta">
-                      <span className="data-chip">{prediction.verdict}</span>
-                      <span className="data-chip">{prediction.model_used}</span>
-                      <span className="data-chip">{Math.round(prediction.latency_ms ?? 0)} ms</span>
-                      <StatusBadge value={prediction.ip_state?.state} />
-                    </div>
-                    <div className="shap-list">
-                      {(prediction.shap_top3 ?? []).slice(0, 3).map(([feature, value]) => (
-                        <div className="shap-row" key={feature}>
-                          <span>{feature}</span>
-                          <strong>{value.toFixed(3)}</strong>
-                        </div>
-                      ))}
+                <div>
+                  <div className="panel-kicker">system risk</div>
+                  <div className="risk-dial">
+                    <div className="dial-core">
+                      <strong>{formatPct(riskScore)}</strong>
+                      <span>
+                        {riskScore >= 0.7 ? "critical" : riskScore >= 0.4 ? "elevated" : "nominal"}
+                      </span>
                     </div>
                   </div>
                 </div>
-              )}
-            </aside>
+
+                <div style={{ borderTop: "1px solid var(--stroke-soft)", paddingTop: 16 }}>
+                  <div className="panel-kicker" style={{ marginBottom: 12 }}>
+                    latest detections
+                  </div>
+
+                  {events.filter(e => e.label === 1).length === 0 ? (
+                    <div className="empty-state" style={{ minHeight: 120 }}>
+                      no tunnel detections yet
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gap: 10 }}>
+                      {events
+                        .filter(e => e.label === 1)
+                        .slice(0, 5)
+                        .map(e => (
+                          <div
+                            key={e.id ?? e.domain}
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "1fr auto",
+                              gap: "6px 12px",
+                              padding: "10px 12px",
+                              border: "1px solid rgba(239,68,68,0.22)",
+                              borderRadius: 8,
+                              background: "rgba(239,68,68,0.05)",
+                              animation: "riseIn 400ms ease both",
+                            }}
+                          >
+                            <span
+                              className="feed-domain"
+                              style={{
+                                fontFamily: "var(--font-data)",
+                                fontSize: 12,
+                                color: "var(--text)",
+                              }}
+                            >
+                              {e.domain ?? "unknown"}
+                            </span>
+                            <strong
+                              className="mono"
+                              style={{ color: "var(--red)", fontSize: 12 }}
+                            >
+                              {formatScore(e.score)}
+                            </strong>
+                            <span
+                              className="mono"
+                              style={{ color: "var(--faint)", fontSize: 11 }}
+                            >
+                              {e.src_ip ?? "—"}
+                            </span>
+                            <span
+                              className="mono"
+                              style={{ color: "var(--faint)", fontSize: 11, textAlign: "right" }}
+                            >
+                              {timeOnly(e.received_at ?? e.ts)}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{
+                  marginTop: "auto",
+                  paddingTop: 14,
+                  borderTop: "1px solid var(--stroke-soft)",
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr 1fr",
+                  gap: 8,
+                }}>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontFamily: "var(--font-data)", fontSize: 11, color: "var(--faint)", marginBottom: 4 }}>
+                      suspicious
+                    </div>
+                    <strong style={{ fontFamily: "var(--font-heading)", fontSize: 20, color: "var(--amber)" }}>
+                      {formatInt(stats?.ip_summary?.suspicious)}
+                    </strong>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontFamily: "var(--font-data)", fontSize: 11, color: "var(--faint)", marginBottom: 4 }}>
+                      confirmed
+                    </div>
+                    <strong style={{ fontFamily: "var(--font-heading)", fontSize: 20, color: "var(--red)" }}>
+                      {formatInt(stats?.ip_summary?.confirmed)}
+                    </strong>
+                  </div>
+                  <div style={{ textAlign: "center" }}>
+                    <div style={{ fontFamily: "var(--font-data)", fontSize: 11, color: "var(--faint)", marginBottom: 4 }}>
+                      blocked
+                    </div>
+                    <strong style={{ fontFamily: "var(--font-heading)", fontSize: 20, color: "#7f1d1d" }}>
+                      {formatInt(stats?.ip_summary?.blocked)}
+                    </strong>
+                  </div>
+                </div>
+              </aside>
+
           </section>
 
           <div className="stats-grid reveal-motion">
