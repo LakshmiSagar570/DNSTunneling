@@ -154,24 +154,14 @@ async def register(
         is_active     = True,
     )
     db.add(org)
+    db.add(org)
     await db.flush()
-
-    # Auto-generate first API key
-    key_data = await create_api_key(db, org.id, name="default")
-
-    # Issue JWT
-    token = create_access_token(str(org.id), org.name, org.tier)
-    _set_auth_cookie(response, token)
 
     await log_audit_event(db, "REGISTER", str(org.id), _get_client_ip(request),
                           {"email": body.email})
 
     return {
-        "org_id":   str(org.id),
-        "org_name": org.name,
-        "tier":     org.tier,
-        "api_key":  key_data,    # raw key shown once here
-        "message":  "Registration successful. Save your API key — it won't be shown again.",
+        "message": "Registration successful. Please login to continue.",
     }
 
 

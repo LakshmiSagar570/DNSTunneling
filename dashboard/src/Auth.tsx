@@ -239,9 +239,11 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         })
         const data = await res.json()
         if (!res.ok) { setError(formatApiError(data.detail, 'Registration failed')); setLoading(false); return }
-        // Show API key exactly once
-        setNewApiKey(data.api_key?.raw_key ?? '')
-
+          if (data.api_key?.raw_key) {
+            setNewApiKey(data.api_key.raw_key)
+          } else {
+            navigate('/login', { replace: true })
+          }
       } else {
         const res = await fetch(`${API_BASE}/auth/login`, {
           method: 'POST',

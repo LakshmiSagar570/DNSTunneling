@@ -50,11 +50,11 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import List, Optional
 from uuid import UUID
-
+import asyncio
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -71,7 +71,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from auth.dependencies import OrgContext, log_audit_event, require_api_key, require_jwt
 from auth.router import router as auth_router
 from db.connection import close_db, get_db, init_db
-from db.models import Alert, AuditLog, DNSEvent, IPState, Organisation
+from db.models import Alert, AuditLog, DNSEvent, IPState, Organisation, APIKey
 from features.extractor import alexa_match
 from features.flow_extractor import IPFlowState
 from features.entropy import shannon_entropy
@@ -83,7 +83,13 @@ _MODEL_DIR       = Path(__file__).parent.parent / "model" / "saved_model"
 _MODEL_ARTIFACTS = ("content_xgb.pkl", "content_rf.pkl", "ngram_model.pkl")
 MAX_INGEST_BYTES = 512_000        # 512 KB max per /api/ingest request
 MAX_BATCH_SIZE   = 500            # max DNS queries per batch
-ALERT_THRESHOLD  = 0.85
+ALERT_THRESHOLD  = 0.65
+
+TIER_LIMITS = {
+    "free":       500,    # events/day
+    "pro":      10_000,
+    "enterprise": None,   # unlimited
+}
 
 ALLOWED_ORIGINS = os.environ.get(
     "ALLOWED_ORIGINS",
@@ -96,7 +102,7 @@ limiter = Limiter(key_func=get_remote_address)
 # ── In-memory singletons ───────────────────────────────────────────────────────
 predictor:    Optional[DNSTunnelPredictor]   = None
 flow_tracker: dict[str, IPFlowState]         = {}   # keyed by "org_id:src_ip"
-
+_flow_lock = asyncio.Lock()
 
 def _ensure_model_artifacts() -> None:
     missing = [name for name in _MODEL_ARTIFACTS if not (_MODEL_DIR / name).exists()]
@@ -223,11 +229,12 @@ def _flow_key(org_id: str, src_ip: str) -> str:
     return f"{org_id}:{src_ip}"
 
 
-def _get_flow_features(org_id: str, src_ip: str, domain: str, entropy: float) -> dict:
+async def _get_flow_features(org_id: str, src_ip: str, domain: str, entropy: float) -> dict:
     key = _flow_key(org_id, src_ip)
-    if key not in flow_tracker:
-        flow_tracker[key] = IPFlowState(window_secs=30, burst_secs=5)
-    return flow_tracker[key].update(ts=time.time(), domain=domain, entropy=entropy)
+    async with _flow_lock:
+        if key not in flow_tracker:
+            flow_tracker[key] = IPFlowState(window_secs=30, burst_secs=5)
+        return flow_tracker[key].update(ts=time.time(), domain=domain, entropy=entropy)
 
 
 def _severity(score: float) -> str:
@@ -273,7 +280,7 @@ async def _upsert_ip_state(db, org_id, src_ip, score, label):
     )
     s = result.scalar_one_or_none()
     if s is None:
-        s = IPState(org_id=org_id, src_ip=src_ip)
+        s = IPState(org_id=org_id, src_ip=src_ip, score_sum=0.0, query_count=0, streak=0, state="CLEAN")
         db.add(s)
 
     s.score_sum   += score
@@ -299,6 +306,45 @@ async def health():
             "tracked_ips": len(flow_tracker)}
 
 
+
+AGENT_BINARY = Path(__file__).parent.parent / 'agent' / 'dist' / 'dns-sentinel-agent'
+AGENT_VERSION_STR = '1.0.0'
+
+@app.get('/api/agent/download')
+@limiter.limit('10/minute')
+async def download_agent(
+    request: Request,
+    org:     OrgContext   = Depends(require_jwt),
+):
+    """
+    Serve the dns-sentinel-agent binary to authenticated org admins.
+    Gated behind JWT — only logged-in dashboard users can download.
+    """
+    if not AGENT_BINARY.exists():
+        raise HTTPException(503, 'Agent binary not available. Contact support.')
+    return FileResponse(
+        path            = str(AGENT_BINARY),
+        media_type      = 'application/octet-stream',
+        filename        = 'dns-sentinel-agent',
+        headers         = {
+            'X-Agent-Version':     AGENT_VERSION_STR,
+            'X-Agent-SHA256':      _agent_checksum(),
+            'Content-Disposition': 'attachment; filename=dns-sentinel-agent',
+        },
+    )
+
+def _agent_checksum() -> str:
+    """Return SHA-256 of the agent binary (cached after first read)."""
+    sha_file = AGENT_BINARY.with_suffix('.sha256')
+    if sha_file.exists():
+        return sha_file.read_text().split()[0].strip()
+    import hashlib
+    h = hashlib.sha256()
+    with open(AGENT_BINARY, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
 @app.post("/api/ingest")
 @limiter.limit("200/minute")
 async def ingest(
@@ -315,10 +361,29 @@ async def ingest(
     org_uuid = UUID(org.org_id)
     results  = []
 
+    # ── Quota check ────────────────────────────────────────────────
+    org_result = await db.execute(select(Organisation).where(Organisation.id == org_uuid))
+    org_record = org_result.scalar_one_or_none()
+    if org_record:
+        daily_limit = TIER_LIMITS.get(org_record.tier, 500)
+        if daily_limit is not None:
+            since = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+            usage_result = await db.execute(
+                select(func.count()).select_from(DNSEvent)
+                .where(DNSEvent.org_id == org_uuid)
+                .where(DNSEvent.received_at >= since)
+            )
+            daily_usage = usage_result.scalar() or 0
+            if daily_usage >= daily_limit:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Daily quota of {daily_limit} events reached for {org_record.tier} tier. Upgrade to pro for more."
+                )
+
     for query in body.queries:
         try:
             domain_entropy = shannon_entropy(query.domain)
-            flow = _get_flow_features(org.org_id, query.src_ip, query.domain, domain_entropy)
+            flow = await _get_flow_features(org.org_id, query.src_ip, query.domain, domain_entropy)
 
             result = predictor.predict_domain(
                 query.domain,
@@ -433,11 +498,24 @@ async def get_events(
         .limit(min(limit, 500))
     )
     return [
-        {"id": e.id, "src_ip": str(e.src_ip), "domain": e.domain,
-         "query_type": e.query_type, "score": e.score, "verdict": e.verdict,
-         "received_at": e.received_at.isoformat()}
-        for e in result.scalars().all()
-    ]
+    {
+        "id":         e.id,
+        "src_ip":     str(e.src_ip),
+        "domain":     e.domain,
+        "query_type": e.query_type,
+        "score":      e.score,
+        "label":      e.label,
+        "verdict":    e.verdict,
+        "received_at": e.received_at.isoformat(),
+        "shap_feat1": e.shap_feat1,
+        "shap_val1":  e.shap_val1,
+        "shap_feat2": e.shap_feat2,
+        "shap_val2":  e.shap_val2,
+        "shap_feat3": e.shap_feat3,
+        "shap_val3":  e.shap_val3,
+    }
+    for e in result.scalars().all()
+]
 
 
 @app.get("/api/timeline")
@@ -527,13 +605,13 @@ async def reset_ip(
         s.state=s.blocked_at=None; s.state="CLEAN"
         s.score_sum=s.query_count=s.streak=0
         s.blocked_at=None
-
-    flow_tracker.pop(_flow_key(org.org_id, ip), None)
+    async with _flow_lock:
+        flow_tracker.pop(_flow_key(org.org_id, ip), None)
     return {"reset": True, "ip": ip}
 
 
 @app.get("/api/ips")
-@limiter.limit("20/minute")
+@limiter.limit("120/minute")
 async def list_ips(
     request: Request, active_only: bool = False,
     org: OrgContext = Depends(require_jwt), db: AsyncSession = Depends(get_db),
@@ -543,7 +621,40 @@ async def list_ips(
         q = q.where(IPState.state.in_(["SUSPICIOUS","CONFIRMED","BLOCKED"]))
     result = await db.execute(q.order_by(IPState.last_seen_at.desc()).limit(200))
     return [
-        {"src_ip": str(s.src_ip), "state": s.state, "query_count": s.query_count,
-         "streak": s.streak, "last_seen": s.last_seen_at.isoformat() if s.last_seen_at else None}
-        for s in result.scalars().all()
+    {
+        "ip":           str(s.src_ip),
+        "state":        s.state,
+        "mean_score":   round(s.score_sum / s.query_count, 4) if s.query_count else 0.0,
+        "total_queries": s.query_count,
+        "streak":       s.streak,
+        "flagged_queries": s.streak,   # streak = consecutive tunnel queries = flagged
+        "last_seen":    s.last_seen_at.isoformat() if s.last_seen_at else None,
+    }
+    for s in result.scalars().all()
+]
+
+
+@app.get("/api/audit")
+@limiter.limit("30/minute")
+async def get_audit_log(
+    request: Request,
+    limit: int = 50,
+    org: OrgContext = Depends(require_jwt),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(
+        select(AuditLog)
+        .where(AuditLog.org_id == UUID(org.org_id))
+        .order_by(AuditLog.created_at.desc())
+        .limit(min(limit, 200))
+    )
+    return [
+        {
+            "id": row.id,
+            "event_type": row.event_type,
+            "actor_ip": str(row.actor_ip) if row.actor_ip else None,
+            "detail": row.detail,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in result.scalars().all()
     ]

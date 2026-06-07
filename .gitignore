@@ -56,3 +56,36 @@ package-lock.json
 # ── Misc ─────────────────────────────────────────
 *.log
 .pytest_cache/
+
+# ── PyInstaller agent build artifacts ────────────
+agent/build/
+agent/dist/
+*.spec.bak
+
+# ── Agent config (contains real API keys) ────────
+agent/.env
+agent/dist/.env
+agent/dist/.env.example
+
+# ── cookies / test auth files ────────────────────
+cookies.txt
+/tmp/loop_cookies.txt
+
+# ── Alexa/Tranco dataset (large, regeneratable) ──
+data/alexa_top10k.pkl
+
+# ── Vite build artifacts ──────────────────────────
+dashboard/dist/
+dashboard/.vite/
+dashboard/node_modules/
+
+# ── Vite logs ────────────────────────────────────
+dashboard/vite-dev.log
+dashboard/vite-preview.log
+
+# ── Root node_modules (stray) ────────────────────
+/node_modules/
+
+# ── Test artifacts ────────────────────────────────
+.coverage
+htmlcov/

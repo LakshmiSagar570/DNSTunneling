@@ -12,6 +12,7 @@ imbalanced-learn
 # API
 fastapi
 uvicorn[standard]
+asyncio
 python-multipart
 # Auth & Security
 passlib[bcrypt]

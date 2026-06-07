@@ -29,6 +29,8 @@ const api = axios.create({
 type HealthResponse = {
   status?: string;
   models_loaded?: boolean;
+  org_id?: string;        // returned by /health if logged in
+  tracked_ips?: number;
 };
 
 type ShapPair = [string, number];
@@ -79,6 +81,32 @@ type AlertRow = EventRow & {
   event_id?: number;
   severity?: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | string;
   acknowledged?: number;
+};
+
+type ApiKeyResponse = {
+  id: string;
+  name: string;
+  key_prefix: string;
+  is_active: boolean;
+  last_used_at: string | null;
+  request_count: number;
+};
+
+type CreateKeyResponse = {
+  id: string;
+  name: string;
+  key_prefix: string;
+  raw_key: string;
+  is_active: boolean;
+  created_at: string;
+};
+
+type AuditRow = {
+  id: number;
+  event_type: string;
+  actor_ip: string | null;
+  detail: Record<string, unknown> | null;
+  created_at: string;
 };
 
 type IpState = {
@@ -421,15 +449,25 @@ export default function App() {
   const [alerts, setAlerts] = useState<AlertRow[]>([]);
   const [ips, setIps] = useState<IpState[]>([]);
   const [lastUpdated, setLastUpdated] = useState<string>("--:--:--");
+  const [keys, setKeys] = useState<ApiKeyResponse[]>([]);
+  const [tier, setTier] = useState<string>("");
+  const [orgId, setOrgId] = useState<string>("");
+  const [newKeyName, setNewKeyName] = useState("default");
+  const [newKeyValue, setNewKeyValue] = useState<string | null>(null);
+  const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [dailyUsage, setDailyUsage] = useState(0);
 
   const fetchAll = useCallback(async () => {
-    const [healthData, statsData, timelineData, eventsData, alertsData, ipsData] = await Promise.all([
+    const [healthData, statsData, timelineData, eventsData, alertsData, ipsData, keysData, meData, auditData] = await Promise.all([
       getJson<HealthResponse>("/health"),
       getJson<StatsResponse>("/api/stats"),
       getJson<TimelinePoint[]>("/api/timeline?hours=24&bucket_minutes=5"),
       getJson<EventRow[]>("/api/events?limit=80"),
       getJson<AlertRow[]>("/api/alerts?limit=80"),
       getJson<unknown>("/api/ips"),
+      getJson<ApiKeyResponse[]>("/auth/keys"),
+      getJson<{ tier: string; org_id: string; org_name: string }>("/auth/me"),
+      getJson<AuditRow[]>("/api/audit"),
     ]);
 
     if (healthData) setHealth(healthData);
@@ -438,6 +476,11 @@ export default function App() {
     if (eventsData) setEvents(eventsData);
     if (alertsData) setAlerts(alertsData);
     if (ipsData) setIps(normalizeIps(ipsData));
+    if (keysData) setKeys(keysData);
+    if (meData?.tier) setTier(meData.tier);
+    if (meData?.org_id) setOrgId(meData.org_id);
+    if (auditData) setAudit(auditData);
+    if (statsData?.total_events) setDailyUsage(statsData.total_events);
     setLastUpdated(new Date().toLocaleTimeString([], { hour12: false }));
   }, []);
 
@@ -449,8 +492,6 @@ export default function App() {
     }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [fetchAll]);
-
-  
 
   const handleAck = async (id: number) => {
     await postJson(`/api/alerts/${id}/ack`, {});
@@ -467,6 +508,41 @@ export default function App() {
     await fetchAll();
   };
 
+  const handleDownloadConfig = () => {
+    const configOrgId = orgId;
+    const config = [
+      `${newKeyValue ? `SENTINEL_API_KEY=${newKeyValue}` : `# SENTINEL_API_KEY=dnssentinel_<paste_full_key_here>  # prefix: ${keys[0]?.key_prefix ?? "none"}`}`,
+      `SENTINEL_API_URL=${API_BASE}`,
+      `SENTINEL_ORG_ID=${configOrgId}`,
+      `SENTINEL_INTERFACE=eth0`,
+      `SENTINEL_BATCH_SIZE=50`,
+      `SENTINEL_FLUSH_INTERVAL=5`,
+      `SENTINEL_VERIFY_TLS=true`,
+    ].join("\n");
+
+    const blob = new Blob([config], { type: "text/plain" });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement("a");
+    a.href     = url;
+    a.download = "sentinel-agent.env";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCreateKey = async () => {
+    const data = await postJson<CreateKeyResponse>("/auth/keys", { name: newKeyName });
+    if (data?.raw_key) {
+      setNewKeyValue(data.raw_key);
+      await fetchAll();
+    }
+  };
+
+  const handleRevokeKey = async (keyId: string) => {
+    await api.delete(`/auth/keys/${keyId}`);
+    if (newKeyValue) setNewKeyValue(null);
+    await fetchAll();
+  };
+
   const tunnelRate = useMemo(() => {
     const total = stats?.total_events ?? 0;
     return total > 0 ? (stats?.tunnel_events ?? 0) / total : 0;
@@ -478,7 +554,7 @@ export default function App() {
     return Math.min(tunnelRate * 0.55 + alertPressure * 0.28 + criticalPressure * 0.17, 1);
   }, [stats, tunnelRate]);
 
-  const latestTunnelEvent = useMemo(() => events.find((event) => event.label === 1) ?? null, [events]);
+  const latestTunnelEvent = useMemo(() => events.find((event) => event.verdict === "TUNNEL") ?? null, [events]);
 
   const shapRows = useMemo<ShapPair[]>(() => {
   return eventShap(latestTunnelEvent);
@@ -1343,7 +1419,47 @@ export default function App() {
                 style={{ color: online && modelLoaded ? "var(--green)" : "var(--amber)", background: online ? "currentColor" : "var(--red)" }}
               />
               {online ? "online" : "offline"}
+              
             </div>
+            {tier && (
+          <span style={{
+            padding: "4px 10px",
+            borderRadius: 6,
+            border: `1px solid ${tier === "pro" ? "rgba(168,85,247,0.5)" : "rgba(0, 210, 247, 0.85)"}`,
+            background: tier === "pro" ? "rgba(168,85,247,0.12)" : "rgba(255,255,255,0.04)",
+            color: tier === "pro" ? "var(--violet)" : "var(--faint)",
+            fontFamily: "var(--font-data)",
+            fontSize: 11,
+            letterSpacing: 1,
+            textTransform: "uppercase" as const,
+          }}>
+            {tier}
+          </span>
+)}
+            <button
+                className="ghost-button"
+                onClick={handleDownloadConfig}
+                style={{ fontFamily: "var(--font-data)", fontSize: 12, whiteSpace: "nowrap" }}
+              >
+                ⬇ agent config
+              </button>
+            <button
+                className="ghost-button"
+                onClick={async () => {
+                  try {
+                    const resp = await api.get('/api/agent/download', { responseType: 'blob' });
+                    const url  = URL.createObjectURL(resp.data);
+                    const a    = document.createElement('a');
+                    a.href     = url;
+                    a.download = 'dns-sentinel-agent';
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  } catch { alert('Agent binary not available. Contact support.'); }
+                }}
+                style={{ fontFamily: 'var(--font-data)', fontSize: 12, whiteSpace: 'nowrap' }}
+              >
+                ⬇ agent binary
+              </button>
             <button
                 className="ghost-button"
                 style={{ fontSize: 12, padding: '6px 12px', minHeight: 36 }}
@@ -1352,8 +1468,50 @@ export default function App() {
                 window.location.href = '/login'
                 }}> sign out </button>
           </div>
+          {tier && (
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <span style={{
+                padding: "4px 10px",
+                borderRadius: 6,
+                border: `1px solid ${tier === "pro" ? "rgba(168,85,247,0.5)" : "rgba(255,255,255,0.12)"}`,
+                background: tier === "pro" ? "rgba(168,85,247,0.12)" : "rgba(255,255,255,0.04)",
+                color: tier === "pro" ? "var(--violet)" : "var(--faint)",
+                fontFamily: "var(--font-data)",
+                fontSize: 11,
+                letterSpacing: 1,
+                textTransform: "uppercase" as const,
+              }}>
+                {tier}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 120 }}>
+                <div style={{
+                  flex: 1,
+                  height: 6,
+                  borderRadius: 3,
+                  background: "rgba(255,255,255,0.06)",
+                  overflow: "hidden",
+                }}>
+                  <div style={{
+                    height: "100%",
+                    width: `${Math.min((dailyUsage / (tier === "pro" ? 10000 : 500)) * 100, 100)}%`,
+                    background: dailyUsage >= (tier === "pro" ? 9000 : 450) ? "var(--red)" : "var(--purple)",
+                    transition: "width 600ms ease",
+                  }} />
+                </div>
+                <span style={{
+                  fontFamily: "var(--font-data)",
+                  fontSize: 10,
+                  color: "var(--faint)",
+                  minWidth: 50,
+                  textAlign: "right",
+                }}>
+                  {dailyUsage}/{tier === "pro" ? "10k" : "500"}
+                </span>
+              </div>
+            </div>
+          )}
         </header>
-
+                
         <main className="page">
           <section className="hero-grid reveal-motion">
             <div className="hero-panel">
@@ -1551,10 +1709,10 @@ export default function App() {
                         <span className="feed-time">{timeOnly(event.ts)}</span>
                         <span className="mono">{event.src_ip ?? "0.0.0.0"}</span>
                         <span className="feed-domain">{event.domain ?? "unknown"}</span>
-                        <span style={{ color: event.label === 1 ? "var(--red)" : "var(--green)" }}>
-                          {event.label === 1 ? "TUNNEL" : "BENIGN"}
+                        <span style={{ color: event.verdict === "TUNNEL" ? "var(--red)" : "var(--green)" }}>
+                          {event.verdict ?? (event.label === 1 ? "TUNNEL" : "BENIGN")}
                         </span>
-                        <strong className="mono" style={{ color: (event.score ?? 0) >= 0.85 ? "var(--red)" : "var(--cyan)" }}>
+                        <strong className="mono" style={{ color: (event.score ?? 0) >= 0.65 ? "var(--red)" : "var(--cyan)" }}>
                           {formatScore(event.score)}
                         </strong>
                       </div>
@@ -1680,6 +1838,120 @@ export default function App() {
                         })}
                       </div>
                     </>
+                  )}
+                </div>
+              </section>
+              <section className="panel reveal-motion">
+                <div className="panel-head">
+                  <div>
+                    <p className="panel-kicker">security</p>
+                    <h2 className="panel-title">API keys</h2>
+                  </div>
+                  <span className="data-chip">{keys.length} keys</span>
+                </div>
+                <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+
+                  {/* New key shown once after creation */}
+                  {newKeyValue && (
+                    <div style={{
+                      padding: "10px 14px", borderRadius: 8,
+                      background: "rgba(34,197,94,0.08)", border: "1px solid rgba(34,197,94,0.3)",
+                      fontSize: 12, fontFamily: "var(--font-data)", wordBreak: "break-all"
+                    }}>
+                      <div style={{ color: "var(--green)", marginBottom: 4 }}>⚠ Copy now — shown once</div>
+                      <div style={{ color: "var(--text)" }}>{newKeyValue}</div>
+                      <button className="ghost-button" style={{ marginTop: 8, fontSize: 11 }}
+                        onClick={() => { void navigator.clipboard.writeText(newKeyValue); }}>
+                        copy
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Existing keys */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {keys.filter(k => k.is_active).map(k => (
+                      <div key={k.id} style={{
+                        display: "flex", alignItems: "center", justifyContent: "space-between",
+                        padding: "8px 12px", borderRadius: 8,
+                        background: "rgba(255,255,255,0.03)", border: "1px solid var(--stroke)",
+                        gap: 10
+                      }}>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 13, color: "var(--text)" }}>{k.name}</div>
+                          <div style={{ fontSize: 11, fontFamily: "var(--font-data)", color: "var(--muted)" }}>
+                            {k.key_prefix}... · {k.request_count} reqs
+                            {k.last_used_at ? ` · last used ${timeOnly(k.last_used_at)}` : " · never used"}
+                          </div>
+                        </div>
+                        <button className="danger-button" style={{ fontSize: 11, whiteSpace: "nowrap" }}
+                          onClick={() => void handleRevokeKey(k.id)}>
+                          revoke
+                        </button>
+                      </div>
+                    ))}
+                    {keys.filter(k => k.is_active).length === 0 && (
+                      <div className="empty-state">no active keys</div>
+                    )}
+                  </div>
+
+                  {/* Create new key */}
+                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                    <input
+                      value={newKeyName}
+                      onChange={e => setNewKeyName(e.target.value)}
+                      placeholder="key name"
+                      style={{
+                        flex: 1, padding: "7px 10px", borderRadius: 7, fontSize: 12,
+                        background: "rgba(255,255,255,0.04)", border: "1px solid var(--stroke)",
+                        color: "var(--text)", fontFamily: "var(--font-data)"
+                      }}
+                    />
+                    <button className="ghost-button" style={{ fontSize: 12, whiteSpace: "nowrap" }}
+                      onClick={() => void handleCreateKey()}>
+                      + new key
+                    </button>
+                  </div>
+
+                </div>
+              </section>
+
+              <section className="panel reveal-motion">
+                <div className="panel-head">
+                  <div>
+                    <p className="panel-kicker">security</p>
+                    <h2 className="panel-title">Audit log</h2>
+                  </div>
+                  <span className="data-chip">{audit.length} events</span>
+                </div>
+                <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 400, overflowY: "auto" }}>
+                  {audit.length === 0 ? (
+                    <div className="empty-state">no audit events</div>
+                  ) : (
+                    audit.map(row => (
+                      <div key={row.id} style={{
+                        padding: "8px 12px", borderRadius: 7,
+                        background: "rgba(255,255,255,0.03)", border: "1px solid var(--stroke)",
+                        fontSize: 11
+                      }}>
+                        <div style={{ color: "var(--text)", fontFamily: "var(--font-data)", marginBottom: 2 }}>
+                          {row.event_type}
+                        </div>
+                        <div style={{ color: "var(--faint)", fontSize: 10, marginBottom: 4 }}>
+                          {row.actor_ip && <span>{row.actor_ip} · </span>}
+                          {timeOnly(row.created_at)}
+                        </div>
+                        {row.detail && (
+                          <div style={{
+                            color: "rgba(124,106,247,0.8)",
+                            fontSize: 10,
+                            fontFamily: "var(--font-data)",
+                            opacity: 0.8
+                          }}>
+                            {typeof row.detail === "string" ? row.detail : JSON.stringify(row.detail)}
+                          </div>
+                        )}
+                      </div>
+                    ))
                   )}
                 </div>
               </section>

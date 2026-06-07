@@ -36,8 +36,8 @@ def train_ngram_model(domain_list: list) -> None:
 
 def ngram_score(s: str) -> float:
     """
-    Mean log-probability under bigram model.
-    Benign: ~-2 to -4 | Tunnel: ~-8 to -14
+    Mean bigram frequency (matches training).
+    Benign: higher freq | Tunnel: lower freq (~1e-9)
     Returns 0.0 if model not yet trained.
     """
     if not _BIGRAM_MODEL:
@@ -45,11 +45,10 @@ def ngram_score(s: str) -> float:
     clean = re.sub(r"[^a-z]", "", s.lower())
     if len(clean) < 2:
         return 0.0
-    log_prob, count = 0.0, 0
-    for i in range(len(clean) - 1):
-        log_prob += math.log(_BIGRAM_MODEL.get(clean[i : i + 2], 1e-7))
-        count    += 1
-    return round(log_prob / max(count, 1), 4)
+    grams = [clean[i:i+2] for i in range(len(clean) - 1)]
+    if not grams:
+        return 0.0
+    return round(sum(_BIGRAM_MODEL.get(g, 1e-9) for g in grams) / len(grams), 9)
 
 
 # ── Shannon Entropy ─────────────────────────────────────────────────────────────

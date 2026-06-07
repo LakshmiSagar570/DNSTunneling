@@ -40,7 +40,6 @@ CONTENT_FEATURES = [
     "ngram_score",
     "lexical_diversity",
     "vowel_deviation",
-    "alexa_match",
     "label_length_ratio",
     "entropy_x_length",
     "digit_entropy",
@@ -75,10 +74,17 @@ class DNSTunnelPredictor:
         import features.extractor as _ext
         _ent._BIGRAM_MODEL = self.ngram_model
         project_root = pathlib.Path(__file__).resolve().parent.parent
-        self.alexa_set = _ext.load_alexa_set([
-            project_root / "data" / "raw" / "top-1m_transco.csv",
-            project_root / "data" / "raw" / "majestic_million.csv",
-        ])
+        _pkl = project_root / "data" / "alexa_top10k.pkl"
+        if _pkl.exists():
+            import pickle
+            with open(_pkl, "rb") as _f:
+                self.alexa_set = pickle.load(_f)
+            _ext.ALEXA_SET.update(self.alexa_set)
+        else:
+            self.alexa_set = _ext.load_alexa_set([
+                project_root / "data" / "raw" / "top-1m_transco.csv",
+                project_root / "data" / "raw" / "majestic_million.csv",
+            ])
 
         print(f"[DNSTunnelPredictor] Models loaded from {base}")
         print(f"  content_xgb : {type(self.content_xgb).__name__}")
