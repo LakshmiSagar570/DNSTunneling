@@ -1,67 +1,62 @@
-import pyshark
-import pandas as pd
-from features.extractor import extract_features
+"""
+capture/pcap_reader.py
+───────────────────────
+Parse a PCAP file and extract DNS queries for ML scoring.
+Uses Scapy (no tshark/pyshark dependency).
+
+Usage:
+    python capture/pcap_reader.py <file.pcap>
+"""
+
+from typing import List, Optional
+from pathlib import Path
 
 
-def read_pcap(filepath: str, label: int = -1) -> pd.DataFrame:
+def read_pcap_queries(filepath: str) -> List[dict]:
     """
-    Parse a PCAP file, extract features from every DNS query.
-    label: 0 = benign, 1 = tunnel, 2 = exfiltration, -1 = unknown
+    Parse a PCAP file, extract DNS query packets.
+    Returns list of dicts with: domain, src_ip, query_type, ts
+    Only captures queries (qr=0), not responses.
     """
-    cap = pyshark.FileCapture(
-        filepath,
-        display_filter="dns",
-        keep_packets=False
-    )
+    from scapy.all import rdpcap
+    from scapy.layers.dns import DNS, DNSQR
+    from scapy.layers.inet import IP
 
-    records = []
+    path = Path(filepath)
+    if not path.exists():
+        raise FileNotFoundError(f"PCAP not found: {filepath}")
+    if path.stat().st_size > 50 * 1024 * 1024:  # 50MB cap
+        raise ValueError("PCAP file too large (max 50MB)")
 
-    for pkt in cap:
+    packets = rdpcap(str(path))
+
+    qtype_map = {
+        1:"A", 28:"AAAA", 5:"CNAME", 15:"MX",
+        16:"TXT", 10:"NULL", 12:"PTR", 33:"SRV",
+    }
+
+    queries = []
+    for pkt in packets:
         try:
-            dns = pkt.dns
-
-            # Only process query packets (not responses)
-            if dns.flags_response == "0":
+            if not pkt.haslayer(DNS):
                 continue
+            dns = pkt[DNS]
+            if dns.qr != 0:          # 0 = query, 1 = response
+                continue
+            if not dns.qd:
+                continue
+            domain = dns.qd.qname.decode("utf-8", errors="ignore").rstrip(".")
+            if not domain:
+                continue
+            qtype  = qtype_map.get(dns.qd.qtype, "OTHER")
+            src_ip = pkt[IP].src if pkt.haslayer(IP) else "0.0.0.0"
+            queries.append({
+                "domain":     domain,
+                "src_ip":     src_ip,
+                "query_type": qtype,
+                "ts":         float(pkt.time),
+            })
+        except Exception:
+            continue
 
-            domain      = str(dns.qry_name)
-            query_type  = str(dns.qry_type)
-            resp_size   = int(pkt.length)
-            ttl         = int(dns.resp_ttl) if hasattr(dns, "resp_ttl") else 300
-
-            features = extract_features(
-                domain=domain,
-                query_type=query_type,
-                response_size=resp_size,
-                ttl=ttl,
-            )
-
-            features["domain"] = domain
-            features["label"]  = label
-            records.append(features)
-
-        except AttributeError:
-            continue  # Packet missing expected DNS fields, skip
-
-    cap.close()
-
-    return pd.DataFrame(records)
-
-
-if __name__ == "__main__":
-    import sys
-
-    if len(sys.argv) < 2:
-        print("Usage: python capture/pcap_reader.py <file.pcap> [label]")
-        sys.exit(1)
-
-    pcap_path = sys.argv[1]
-    label     = int(sys.argv[2]) if len(sys.argv) > 2 else -1
-
-    df = read_pcap(pcap_path, label=label)
-    print(f"Parsed {len(df)} DNS records")
-    print(df[["domain", "entropy", "query_length", "label"]].head(20))
-
-    out = pcap_path.replace(".pcap", "_features.csv")
-    df.to_csv(out, index=False)
-    print(f"Saved to {out}")
+    return queries

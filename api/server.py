@@ -44,6 +44,7 @@ Security layers
 
 import os
 import time
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from ipaddress import ip_address
@@ -52,7 +53,7 @@ from typing import List, Optional
 from uuid import UUID
 import asyncio
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, File, HTTPException, Request, status, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel, Field, field_validator
@@ -61,6 +62,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from auth.dependencies import decode_access_token
 
 load_dotenv()
 
@@ -90,7 +92,7 @@ TIER_LIMITS = {
     "pro":      10_000,
     "enterprise": None,   # unlimited
 }
-
+ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "")
 ALLOWED_ORIGINS = os.environ.get(
     "ALLOWED_ORIGINS",
     "http://localhost:5173,http://127.0.0.1:5173"
@@ -155,11 +157,22 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"]           = "DENY"
     response.headers["X-Content-Type-Options"]    = "nosniff"
     response.headers["Referrer-Policy"]           = "strict-origin-when-cross-origin"
-    response.headers["Content-Security-Policy"]   = (
-        "default-src 'self'; script-src 'self'; "
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; connect-src 'self';"
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self';"
     )
+    response.headers["Permissions-Policy"]          = "camera=(), microphone=(), geolocation=(), payment=()"
+    response.headers["Cross-Origin-Opener-Policy"]  = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    response.headers["Cache-Control"]               = "no-store"   # never cache API responses
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
     if "server" in response.headers:
         del response.headers["server"]
     return response
@@ -242,7 +255,6 @@ def _severity(score: float) -> str:
     if score >= 0.93: return "HIGH"
     return "MEDIUM"
 
-
 async def _persist_event(db, org_id, query, result, agent_version):
     score   = float(result.get("malicious_prob", result.get("score", 0.0)))
     label   = int(result.get("label", 0))
@@ -273,39 +285,62 @@ async def _persist_event(db, org_id, query, result, agent_version):
 
 
 async def _upsert_ip_state(db, org_id, src_ip, score, label):
+    from sqlalchemy import text
+
+    await db.execute(text("""
+        INSERT INTO ip_states (org_id, src_ip, state, score_sum, query_count, streak, last_seen_at, blocked_at)
+        VALUES (:org_id, :src_ip, 'CLEAN', :score, 1, :init_streak, NOW(), NULL)
+        ON CONFLICT (org_id, src_ip) DO UPDATE SET
+            score_sum    = ip_states.score_sum + :score,
+            query_count  = ip_states.query_count + 1,
+            streak       = CASE WHEN :label = 1 THEN ip_states.streak + 1 ELSE 0 END,
+            last_seen_at = NOW()
+        WHERE ip_states.state != 'BLOCKED'
+    """), {
+        "org_id":      str(org_id),
+        "src_ip":      src_ip,
+        "score":       score,
+        "label":       label,
+        "init_streak": 1 if label == 1 else 0,
+    })
+
+    db.expire_all()   # ← THIS IS THE FIX — flush stale ORM cache after raw SQL
+
     result = await db.execute(
         select(IPState)
         .where(IPState.org_id == org_id)
         .where(IPState.src_ip == src_ip)
     )
-    s = result.scalar_one_or_none()
-    if s is None:
-        s = IPState(org_id=org_id, src_ip=src_ip, score_sum=0.0, query_count=0, streak=0, state="CLEAN")
-        db.add(s)
-
-    s.score_sum   += score
-    s.query_count += 1
-    s.last_seen_at = datetime.now(timezone.utc)
-    s.streak       = (s.streak + 1) if label == 1 else 0
-
-    mean = s.score_sum / s.query_count
+    s = result.scalar_one()
     if s.state != "BLOCKED":
-        if s.streak >= 10 or mean >= 0.92:   s.state = "CONFIRMED"
-        elif s.streak >= 5 or mean >= 0.80:  s.state = "SUSPICIOUS"
-        else:                                s.state = "CLEAN"
-
+        mean = s.score_sum / s.query_count
+        if s.streak >= 10 or mean >= 0.92:  s.state = "CONFIRMED"
+        elif s.streak >= 5 or mean >= 0.80: s.state = "SUSPICIOUS"
+        else:                               s.state = "CLEAN"
     await db.flush()
-
+    return s
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
-
 import hmac, hashlib
 @app.get("/health")
-async def health():
-    return {"status": "ok", "models_loaded": predictor is not None,
-            "tracked_ips": len(flow_tracker)}
+async def health(request: Request):
+    # Try to get JWT — if present, return full status; otherwise minimal
+    token = request.cookies.get("access_token")
+    is_auth = False
+    if token:
+        try:
+            decode_access_token(token)
+            is_auth = True
+        except Exception:
+            pass
 
-
+    if is_auth:
+        return {
+            "status": "ok",
+            "models_loaded": predictor is not None,
+            "tracked_ips": len(flow_tracker),
+        }
+    return {"status": "ok"}
 
 AGENT_BINARY = Path(__file__).parent.parent / 'agent' / 'dist' / 'dns-sentinel-agent'
 AGENT_VERSION_STR = '1.0.0'
@@ -345,6 +380,120 @@ def _agent_checksum() -> str:
             h.update(chunk)
     return h.hexdigest()
 
+
+@app.post("/api/upload-pcap")
+@limiter.limit("10/minute")
+async def upload_pcap(
+    request:  Request,
+    file:     UploadFile       = File(...),
+    org:      OrgContext       = Depends(require_jwt),
+    db:       AsyncSession     = Depends(get_db),
+):
+    """
+    Free-tier endpoint: upload a PCAP file, get ML verdicts.
+    Pro tier gets live agent (real-time). Free tier gets this.
+    """
+    if predictor is None:
+        raise HTTPException(503, "ML model not loaded")
+
+    # Only .pcap / .pcapng files
+    fname = file.filename or ""
+    if not fname.endswith((".pcap", ".pcapng")):
+        raise HTTPException(400, "Only .pcap and .pcapng files accepted")
+
+    # Read into temp file (scapy needs a real path)
+    import tempfile, os
+    contents = await file.read()
+    # Validate PCAP/PCAPNG magic bytes — reject anything else
+    PCAP_MAGIC   = {b'\xd4\xc3\xb2\xa1', b'\xa1\xb2\xc3\xd4',   # pcap LE/BE
+                    b'\x4d\x3c\xb2\xa1', b'\xa1\xb2\x3c\x4d'}    # pcap ns-resolution
+    PCAPNG_MAGIC = b'\x0a\x0d\x0d\x0a'
+
+    file_magic = contents[:4]
+    if file_magic not in PCAP_MAGIC and contents[:4] != PCAPNG_MAGIC:
+        raise HTTPException(400, "File is not a valid PCAP or PCAPNG")
+    if len(contents) > 50 * 1024 * 1024:
+        raise HTTPException(413, "File too large (max 50MB)")
+
+    with tempfile.NamedTemporaryFile(suffix=".pcap", delete=False) as tmp:
+        tmp.write(contents)
+        tmp_path = tmp.name
+
+    try:
+        from capture.pcap_reader import read_pcap_queries
+        queries = read_pcap_queries(tmp_path)
+    except Exception as e:
+        os.unlink(tmp_path)
+        raise HTTPException(422, f"Failed to parse PCAP: {type(e).__name__}")
+    finally:
+        try: os.unlink(tmp_path)
+        except: pass
+
+    if not queries:
+        raise HTTPException(422, "No DNS queries found in PCAP")
+    if len(queries) > 2000:
+        queries = queries[:2000]  # cap at 2000 queries per upload
+
+    # Quota check
+    org_uuid = UUID(org.org_id)
+    org_result = await db.execute(select(Organisation).where(Organisation.id == org_uuid))
+    org_record = org_result.scalar_one_or_none()
+    if org_record:
+        daily_limit = TIER_LIMITS.get(org_record.tier, 500)
+        if daily_limit is not None:
+            since = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+            usage_result = await db.execute(
+                select(func.count()).select_from(DNSEvent)
+                .where(DNSEvent.org_id == org_uuid)
+                .where(DNSEvent.received_at >= since)
+            )
+            daily_usage = usage_result.scalar() or 0
+            remaining   = daily_limit - daily_usage
+            if remaining <= 0:
+                raise HTTPException(429, f"Daily quota of {daily_limit} events reached. Upgrade to Pro.")
+            queries = queries[:remaining]  # only process what quota allows
+
+    # Run ML on each query
+    results = []
+    for q in queries:
+        try:
+            from types import SimpleNamespace
+            qobj = SimpleNamespace(**q)
+            domain_entropy = shannon_entropy(q["domain"])
+            flow = await _get_flow_features(org.org_id, q["src_ip"], q["domain"], domain_entropy)
+            result = predictor.predict_domain(
+                q["domain"],
+                alexa_match            = alexa_match(q["domain"]),
+                query_rate             = flow.get("query_rate_per_ip", 0.0),
+                burst_score            = flow.get("burst_score", 0.0),
+                queries_per_30s        = float(flow.get("queries_per_30s", 0)),
+                unique_domains_per_30s = int(flow.get("unique_domains_per_30s", 0)),
+                mean_entropy_per_30s   = float(flow.get("mean_entropy_per_30s", 0.0)),
+                apex_concentration     = float(flow.get("apex_concentration", 0.0)),
+            )
+            score  = float(result.get("malicious_prob", result.get("score", 0.0)))
+            label  = int(result.get("label", 0))
+            await _persist_event(db, org_uuid, qobj, result, "pcap-upload")
+            await _upsert_ip_state(db, org_uuid, q["src_ip"], score, label)
+            results.append({
+                "domain":  q["domain"],
+                "src_ip":  q["src_ip"],
+                "score":   round(score, 4),
+                "verdict": "TUNNEL" if label==1 else ("DoH" if label==2 else "BENIGN"),
+            })
+        except Exception as e:
+            print(f"[pcap-upload] Error on {q.get('domain','??')}: {e}")
+            continue
+
+    tunnels = sum(1 for r in results if r["verdict"] == "TUNNEL")
+    return {
+        "filename":  fname,
+        "parsed":    len(queries),
+        "processed": len(results),
+        "tunnels":   tunnels,
+        "results":   results,
+    }
+
 @app.post("/api/ingest")
 @limiter.limit("200/minute")
 async def ingest(
@@ -355,10 +504,39 @@ async def ingest(
 ):
     if predictor is None:
         raise HTTPException(503, "ML model not loaded")
-
-    # ── HMAC verification ──────────────────────────────────────────
     
+    # ── HMAC verification ──────────────────────────────────────────
+    # Agent signs {queries, agent_version} (without hmac_signature field)
+    # using org_id as the HMAC key. We reconstruct and verify here.
+    raw = await request.body()   # Starlette caches body — safe after Pydantic parse
+    try:
+        raw_json = json.loads(raw)
+    except Exception:
+        raise HTTPException(400, "Malformed request body")
+
+    received_sig = raw_json.get("hmac_signature", "")
+    pre_sig      = {k: v for k, v in raw_json.items() if k != "hmac_signature"}
+    pre_sig_bytes = json.dumps(pre_sig, separators=(",", ":")).encode()
+
+    expected_sig = hmac.new(
+        org.org_id.encode(),
+        pre_sig_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_sig, received_sig):
+        raise HTTPException(status_code=401, detail="Invalid HMAC signature")
+
     org_uuid = UUID(org.org_id)
+
+    # Pro tier gate — free orgs must use PCAP upload
+    _tier_check = await db.execute(select(Organisation).where(Organisation.id == org_uuid))
+    _tier_org   = _tier_check.scalar_one_or_none()
+    if _tier_org and _tier_org.tier == "free":
+        raise HTTPException(
+            status_code=403,
+            detail="Live agent requires Pro tier. Upload a PCAP file for free analysis at /api/upload-pcap."
+        )
     results  = []
 
     # ── Quota check ────────────────────────────────────────────────
@@ -431,11 +609,18 @@ async def get_alerts(
         .limit(min(limit, 500))
     )
     return [
-        {"id": a.id, "src_ip": str(a.src_ip), "domain": a.domain,
-         "score": a.score, "severity": a.severity, "status": a.status,
-         "created_at": a.created_at.isoformat()}
-        for a in result.scalars().all()
-    ]
+    {
+        "id":         a.id,
+        "src_ip":     str(a.src_ip),
+        "domain":     a.domain,
+        "score":      a.score,
+        "severity":   a.severity,
+        "status":     a.status,
+        "ts":         a.created_at.isoformat(),     # ← ADD THIS
+        "created_at": a.created_at.isoformat(),
+    }
+    for a in result.scalars().all()
+]
 
 
 @app.post("/api/alerts/{alert_id}/ack")
@@ -472,14 +657,34 @@ async def get_stats(
     total       = await db.scalar(select(func.count()).select_from(DNSEvent).where(DNSEvent.org_id==oid))
     tunnels     = await db.scalar(select(func.count()).select_from(DNSEvent).where(DNSEvent.org_id==oid).where(DNSEvent.label==1))
     open_alerts = await db.scalar(select(func.count()).select_from(Alert).where(Alert.org_id==oid).where(Alert.status=="OPEN"))
+    critical    = await db.scalar(select(func.count()).select_from(Alert).where(Alert.org_id==oid).where(Alert.status=="OPEN").where(Alert.severity=="CRITICAL"))
+    total_ips   = await db.scalar(select(func.count()).select_from(IPState).where(IPState.org_id==oid))
+    suspicious  = await db.scalar(select(func.count()).select_from(IPState).where(IPState.org_id==oid).where(IPState.state=="SUSPICIOUS"))
+    confirmed   = await db.scalar(select(func.count()).select_from(IPState).where(IPState.org_id==oid).where(IPState.state=="CONFIRMED"))
     blocked     = await db.scalar(select(func.count()).select_from(IPState).where(IPState.org_id==oid).where(IPState.state=="BLOCKED"))
+
+    top_result = await db.execute(
+        select(Alert.src_ip, func.count().label("alert_count"))
+        .where(Alert.org_id==oid).where(Alert.status=="OPEN")
+        .group_by(Alert.src_ip).order_by(func.count().desc()).limit(5)
+    )
+    top_ips = [{"ip": str(r.src_ip), "alert_count": r.alert_count} for r in top_result.all()]
+
     return {
-        "total_events":  total or 0,
-        "tunnel_events": tunnels or 0,
-        "benign_events": (total or 0) - (tunnels or 0),
-        "open_alerts":   open_alerts or 0,
-        "blocked_ips":   blocked or 0,
-        "tier":          org.tier,
+        "total_events":      total or 0,
+        "tunnel_events":     tunnels or 0,
+        "benign_events":     (total or 0) - (tunnels or 0),
+        "open_alerts":       open_alerts or 0,
+        "critical_alerts":   critical or 0,
+        "top_offending_ips": top_ips,
+        "ip_summary": {
+            "total_ips":  total_ips or 0,
+            "clean":      (total_ips or 0) - (suspicious or 0) - (confirmed or 0) - (blocked or 0),
+            "suspicious": suspicious or 0,
+            "confirmed":  confirmed or 0,
+            "blocked":    blocked or 0,
+        },
+        "tier": org.tier,
     }
 
 
@@ -499,20 +704,21 @@ async def get_events(
     )
     return [
     {
-        "id":         e.id,
-        "src_ip":     str(e.src_ip),
-        "domain":     e.domain,
-        "query_type": e.query_type,
-        "score":      e.score,
-        "label":      e.label,
-        "verdict":    e.verdict,
+        "id":          e.id,
+        "src_ip":      str(e.src_ip),
+        "domain":      e.domain,
+        "query_type":  e.query_type,
+        "score":       e.score,
+        "label":       e.label,
+        "verdict":     e.verdict,
+        "ts":          e.received_at.isoformat(),   # ← ADD THIS
         "received_at": e.received_at.isoformat(),
-        "shap_feat1": e.shap_feat1,
-        "shap_val1":  e.shap_val1,
-        "shap_feat2": e.shap_feat2,
-        "shap_val2":  e.shap_val2,
-        "shap_feat3": e.shap_feat3,
-        "shap_val3":  e.shap_val3,
+        "shap_feat1":  e.shap_feat1,
+        "shap_val1":   e.shap_val1,
+        "shap_feat2":  e.shap_feat2,
+        "shap_val2":   e.shap_val2,
+        "shap_feat3":  e.shap_feat3,
+        "shap_val3":   e.shap_val3,
     }
     for e in result.scalars().all()
 ]
@@ -541,7 +747,7 @@ async def get_timeline(
         WHERE org_id = :org_id AND received_at >= :since
         GROUP BY 1 ORDER BY 1
     """), {"org_id": str(UUID(org.org_id)), "bucket": bucket_minutes, "since": since})
-    return [{"time": str(r.bucket), "tunnels": r.tunnels, "total": r.total} for r in rows]
+    return [{"bucket": str(r.bucket), "tunnels": r.tunnels, "benign": r.total - r.tunnels} for r in rows]
 
 
 @app.get("/api/ip/{ip}")
@@ -602,9 +808,11 @@ async def reset_ip(
     )
     s = result.scalar_one_or_none()
     if s:
-        s.state=s.blocked_at=None; s.state="CLEAN"
-        s.score_sum=s.query_count=s.streak=0
-        s.blocked_at=None
+        s.state      = "CLEAN"
+        s.score_sum  = 0.0
+        s.query_count = 0
+        s.streak     = 0
+        s.blocked_at = None
     async with _flow_lock:
         flow_tracker.pop(_flow_key(org.org_id, ip), None)
     return {"reset": True, "ip": ip}
@@ -632,6 +840,59 @@ async def list_ips(
     }
     for s in result.scalars().all()
 ]
+
+@app.post("/sys/d1a9f3/upgrade")
+async def admin_set_tier(
+    request: Request,
+    db:      AsyncSession = Depends(get_db),
+):
+    """
+    Set an org's tier manually. Protected by ADMIN_SECRET env var.
+    Usage:
+        curl -X POST http://localhost:8000/admin/set-tier \\
+             -H "X-Admin-Secret: 95645a7a89ca44c16060edc7eac55d9b38a7c9d09cdbaa34959d20252d8f3d99" \\
+             -H "Content-Type: application/json" \\
+             -d '{"org_id": "<uuid>", "tier": "pro"}'
+    """
+    secret = request.headers.get("X-Admin-Secret", "")
+    if not ADMIN_SECRET or not hmac.compare_digest(secret, ADMIN_SECRET):
+        raise HTTPException(404, "Not found")
+    
+
+    body = await request.json()
+    org_id_str = body.get("org_id", "")
+    new_tier   = body.get("tier", "")
+
+    if new_tier not in ("free", "pro", "enterprise"):
+        raise HTTPException(400, "tier must be one of: free, pro, enterprise")
+
+    try:
+        org_uuid = UUID(org_id_str)
+    except ValueError:
+        raise HTTPException(400, "Invalid org_id UUID")
+
+    result = await db.execute(select(Organisation).where(Organisation.id == org_uuid))
+    org_rec = result.scalar_one_or_none()
+    if not org_rec:
+        raise HTTPException(404, f"Organisation {org_id_str} not found")
+
+    old_tier   = org_rec.tier
+    org_rec.tier = new_tier
+    await db.flush()
+
+    await log_audit_event(
+        db, "TIER_CHANGED", org_id_str,
+        request.client.host if request.client else None,
+        {"old_tier": old_tier, "new_tier": new_tier},
+    )
+
+    return {
+        "org_id":   org_id_str,
+        "org_name": org_rec.name,
+        "old_tier": old_tier,
+        "new_tier": new_tier,
+        "updated":  True,
+    }
 
 
 @app.get("/api/audit")

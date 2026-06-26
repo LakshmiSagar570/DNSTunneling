@@ -367,7 +367,13 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             View plans &amp; pricing →
           </Link>
         </div>
-
+        <Link to="/forgot-password"
+          style={{ color: 'rgba(6,182,212,0.7)', fontSize: 12,
+                  textDecoration: 'none', textAlign: 'center',
+                  display: 'block', marginTop: 12,
+                  fontFamily: '"Share Tech Mono", monospace' }}>
+          Forgot password?
+        </Link>
         {/* Floating stat chips — decorative depth elements */}
         <div className="auth-float auth-float--1">
           <span>TUNNEL RATE</span>

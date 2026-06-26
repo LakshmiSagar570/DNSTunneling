@@ -455,7 +455,7 @@ export default function App() {
   const [newKeyName, setNewKeyName] = useState("default");
   const [newKeyValue, setNewKeyValue] = useState<string | null>(null);
   const [audit, setAudit] = useState<AuditRow[]>([]);
-  const [dailyUsage, setDailyUsage] = useState(0);
+  // const [_dailyUsage, setDailyUsage] = useState(0);
 
   const fetchAll = useCallback(async () => {
     const [healthData, statsData, timelineData, eventsData, alertsData, ipsData, keysData, meData, auditData] = await Promise.all([
@@ -480,7 +480,7 @@ export default function App() {
     if (meData?.tier) setTier(meData.tier);
     if (meData?.org_id) setOrgId(meData.org_id);
     if (auditData) setAudit(auditData);
-    if (statsData?.total_events) setDailyUsage(statsData.total_events);
+    // if (statsData?.total_events) setDailyUsage(statsData.total_events);
     setLastUpdated(new Date().toLocaleTimeString([], { hour12: false }));
   }, []);
 
@@ -504,7 +504,7 @@ export default function App() {
   };
 
   const handleReset = async (ip: string) => {
-    await postJson(`api/ip/${encodeURIComponent(ip)}/reset`, {});
+    await postJson(`/api/ip/${encodeURIComponent(ip)}/reset`, {});
     await fetchAll();
   };
 
@@ -557,8 +557,8 @@ export default function App() {
   const latestTunnelEvent = useMemo(() => events.find((event) => event.verdict === "TUNNEL") ?? null, [events]);
 
   const shapRows = useMemo<ShapPair[]>(() => {
-  return eventShap(latestTunnelEvent);
-}, [latestTunnelEvent]);
+    return eventShap(latestTunnelEvent);
+  }, [latestTunnelEvent]);
 
   const shapChartData = useMemo(
     () => shapRows.map(([feature, value]) => ({ feature, value: Math.abs(value), signed: value })),
@@ -1406,13 +1406,30 @@ export default function App() {
               <span>api {API_BASE}</span>
               <span>updated {lastUpdated}</span>
               <a
-                href="/auth/keys"
-                style={{ color: 'var(--cyan)', fontFamily: 'var(--font-data)', fontSize: 12, textDecoration: 'none' }}
+                href="/settings"
+                style={{
+                  color: 'var(--faint)',
+                  fontFamily: 'var(--font-data)',
+                  fontSize: 11,
+                  textDecoration: 'none',
+                  letterSpacing: 0.5,
+                  padding: '3px 8px',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  borderRadius: 5,
+                  transition: 'color 160ms ease-out, border-color 160ms ease-out',
+                }}
+                onMouseEnter={e => {
+                  (e.currentTarget as HTMLAnchorElement).style.color = 'var(--cyan)'
+                  ;(e.currentTarget as HTMLAnchorElement).style.borderColor = 'rgba(6,182,212,0.4)'
+                }}
+                onMouseLeave={_e => {
+                  (_e.currentTarget as HTMLAnchorElement).style.color = 'var(--faint)'
+                  ;(_e.currentTarget as HTMLAnchorElement).style.borderColor = 'rgba(255,255,255,0.08)'
+                }}
               >
-                api keys
+                ⚙ settings
               </a>
             </div>
-
             <div className="health-pill">
               <span
                 className="health-dot"
@@ -1436,82 +1453,82 @@ export default function App() {
             {tier}
           </span>
 )}
+            {tier === 'pro' || tier === 'enterprise' ? (
+              <>
+                <button
+                    className="ghost-button"
+                    onClick={handleDownloadConfig}
+                    style={{ fontFamily: "var(--font-data)", fontSize: 12, whiteSpace: "nowrap" }}
+                  >
+                    ⬇ agent config
+                  </button>
+                <button
+                    className="ghost-button"
+                    onClick={async () => {
+                      try {
+                        const resp = await api.get('/api/agent/download', { responseType: 'blob' });
+                        const url  = URL.createObjectURL(resp.data);
+                        const a    = document.createElement('a');
+                        a.href     = url;
+                        a.download = 'dns-sentinel-agent';
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      } catch { alert('Agent binary not available. Contact support.'); }
+                    }}
+                    style={{ fontFamily: 'var(--font-data)', fontSize: 12, whiteSpace: 'nowrap' }}
+                  >
+                    ⬇ agent binary
+                  </button>
+              </>
+            ) : (
+              <label
+                  className="ghost-button"
+                  style={{ fontFamily: 'var(--font-data)', fontSize: 12, whiteSpace: 'nowrap', cursor: 'pointer' }}
+                >
+                  ⬆ upload pcap
+                  <input
+                    type="file"
+                    accept=".pcap,.pcapng"
+                    style={{ display: 'none' }}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const fd = new FormData();
+                      fd.append('file', file);
+                      try {
+                        const resp = await api.post('/api/upload-pcap', fd, {
+                          headers: { 'Content-Type': 'multipart/form-data' },
+                          timeout: 120000,
+                        });
+                        const d = resp.data;
+                        alert(`✓ PCAP analysed: ${d.processed} queries, ${d.tunnels} tunnels detected.`);
+                        await fetchAll();
+                        } catch (err: unknown) {
+                        const detail = (err as {response?: {data?: {detail?: string}}; message?: string})?.response?.data?.detail
+                          ?? (err as {message?: string})?.message
+                          ?? 'Upload failed.'
+                        alert(`Upload error: ${detail}`)
+                      } finally {
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                </label>
+            )}
             <button
-                className="ghost-button"
-                onClick={handleDownloadConfig}
-                style={{ fontFamily: "var(--font-data)", fontSize: 12, whiteSpace: "nowrap" }}
-              >
-                ⬇ agent config
-              </button>
-            <button
-                className="ghost-button"
-                onClick={async () => {
-                  try {
-                    const resp = await api.get('/api/agent/download', { responseType: 'blob' });
-                    const url  = URL.createObjectURL(resp.data);
-                    const a    = document.createElement('a');
-                    a.href     = url;
-                    a.download = 'dns-sentinel-agent';
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  } catch { alert('Agent binary not available. Contact support.'); }
-                }}
-                style={{ fontFamily: 'var(--font-data)', fontSize: 12, whiteSpace: 'nowrap' }}
-              >
-                ⬇ agent binary
-              </button>
-            <button
-                className="ghost-button"
-                style={{ fontSize: 12, padding: '6px 12px', minHeight: 36 }}
-                onClick={async () => {
-                await api.post('/auth/logout')
-                window.location.href = '/login'
-                }}> sign out </button>
+              className="ghost-button"
+              style={{ fontSize: 12, padding: '6px 12px', minHeight: 36 }}
+              onClick={async () => {
+                await api.post('/auth/logout');
+                window.location.href = '/login';
+              }}
+            >
+              sign out
+            </button>
           </div>
-          {tier && (
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <span style={{
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: `1px solid ${tier === "pro" ? "rgba(168,85,247,0.5)" : "rgba(255,255,255,0.12)"}`,
-                background: tier === "pro" ? "rgba(168,85,247,0.12)" : "rgba(255,255,255,0.04)",
-                color: tier === "pro" ? "var(--violet)" : "var(--faint)",
-                fontFamily: "var(--font-data)",
-                fontSize: 11,
-                letterSpacing: 1,
-                textTransform: "uppercase" as const,
-              }}>
-                {tier}
-              </span>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 120 }}>
-                <div style={{
-                  flex: 1,
-                  height: 6,
-                  borderRadius: 3,
-                  background: "rgba(255,255,255,0.06)",
-                  overflow: "hidden",
-                }}>
-                  <div style={{
-                    height: "100%",
-                    width: `${Math.min((dailyUsage / (tier === "pro" ? 10000 : 500)) * 100, 100)}%`,
-                    background: dailyUsage >= (tier === "pro" ? 9000 : 450) ? "var(--red)" : "var(--purple)",
-                    transition: "width 600ms ease",
-                  }} />
-                </div>
-                <span style={{
-                  fontFamily: "var(--font-data)",
-                  fontSize: 10,
-                  color: "var(--faint)",
-                  minWidth: 50,
-                  textAlign: "right",
-                }}>
-                  {dailyUsage}/{tier === "pro" ? "10k" : "500"}
-                </span>
-              </div>
-            </div>
-          )}
+
         </header>
-                
+      
         <main className="page">
           <section className="hero-grid reveal-motion">
             <div className="hero-panel">
@@ -1691,7 +1708,7 @@ export default function App() {
                   )}
                 </div>
               </section>
-
+              {(tier === 'pro' || tier === 'enterprise') && (
               <section className="panel reveal-motion">
                 <div className="panel-head">
                   <div>
@@ -1720,7 +1737,7 @@ export default function App() {
                   )}
                 </div>
               </section>
-
+              )}
               <section className="panel reveal-motion">
                 <div className="panel-head">
                   <div>
@@ -1841,6 +1858,7 @@ export default function App() {
                   )}
                 </div>
               </section>
+              {(tier === 'pro' || tier === 'enterprise') && (
               <section className="panel reveal-motion">
                 <div className="panel-head">
                   <div>
@@ -1914,7 +1932,7 @@ export default function App() {
 
                 </div>
               </section>
-
+              )}
               <section className="panel reveal-motion">
                 <div className="panel-head">
                   <div>

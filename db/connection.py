@@ -30,6 +30,12 @@ engine = create_async_engine(
     max_overflow    = 20,
     pool_timeout    = 30,
     echo            = False,   # set True only for query debugging
+    connect_args={
+        "server_settings": {
+            "statement_timeout": "30000",    # 30s max per query
+            "lock_timeout": "10000",         # 10s max waiting for locks
+        }
+    }
 )
 
 # ── Session factory ────────────────────────────────────────────────────────────

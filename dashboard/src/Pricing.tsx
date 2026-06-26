@@ -44,8 +44,8 @@ export function PricingPage() {
               </p>
               <ul className="pricing-features">
                 {[
-                  '1 agent installation',
-                  'Up to 10,000 queries/day',
+                  'PCAP upload & analysis',
+                  'Up to 500 queries/day',
                   'Real-time tunnel detection',
                   'SHAP explainability',
                   'IP state machine',
@@ -111,7 +111,7 @@ export function PricingPage() {
               <tbody>
                 {[
                   ['Agent installs',        '1',          'Unlimited'],
-                  ['Queries per day',       '10,000',     'Unlimited'],
+                  ['Queries per day',       '500',     'Unlimited'],
                   ['Event history',         '7 days',     '90 days'],
                   ['SHAP explainability',   '✓',          '✓'],
                   ['IP state machine',      '✓',          '✓'],
