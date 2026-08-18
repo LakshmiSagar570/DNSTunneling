@@ -74,7 +74,7 @@ Attackers encode arbitrary data inside DNS queries to exfiltrate files, establis
 
 | Model | Features | ROC-AUC | F1 |
 |-------|----------|---------|-----|
-| XGBoost + RF Ensemble | 20 content features (entropy, bigram, subdomain depth, label length, etc.) | 0.9992 | 0.9988 |
+| XGBoost + RF Ensemble | 20 content features (entropy, bigram, subdomain depth, label length, etc.) | 0.9647 | 0.9027 |
 | Flow Model | Query rate, burst score, apex concentration, unique domains/30s | — | — |
 
 **Detection threshold:** 0.65 — tuned to minimize false positives on CDN / cloud traffic.
