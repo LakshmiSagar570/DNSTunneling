@@ -7,6 +7,7 @@ import { AuthPage } from './Auth.tsx'
 import { PricingPage } from './Pricing.tsx'
 import { SettingsPage } from './Settings.tsx'
 import { AuthGuard } from './AuthGuard.tsx'
+import HomePage from './Home.tsx'
 import {
   VerifyEmailPage,
   ResendVerificationPage,
@@ -21,8 +22,8 @@ createRoot(document.getElementById('root')!).render(
         <Route path="/register" element={<AuthPage mode="register" />} />
         <Route path="/pricing"  element={<PricingPage />} />
         <Route path="/settings" element={<AuthGuard><SettingsPage /></AuthGuard>} />
-        <Route path="/*"        element={<AuthGuard><App /></AuthGuard>} />
-        <Route path="/verify-email"          element={<VerifyEmailPage />} />
+        <Route path="/"         element={<HomePage />} />
+        <Route path="/*"        element={<AuthGuard><App /></AuthGuard>} />        <Route path="/verify-email"          element={<VerifyEmailPage />} />
         <Route path="/resend-verification"   element={<ResendVerificationPage />} />
         <Route path="/forgot-password"       element={<ForgotPasswordPage />} />
         <Route path="/reset-password"        element={<ResetPasswordPage />} />
